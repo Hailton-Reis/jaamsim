@@ -1,0 +1,146 @@
+name: JAAM-AI Granite real CPU smoke (isolated)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/jaam-ai-real-granite-smoke.yml"
+      - "extensions/academic-assistant/python/local_llama_lab.py"
+      - "extensions/academic-assistant/python/local_llama_smoke.py"
+      - "extensions/academic-assistant/python/local_llama_preflight.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  granite-local-real-smoke:
+    name: IBM Granite 4.0 1B GGUF Q4_K_M / real llama.cpp CPU
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'feature/jaam-ai-granite-real-smoke-v13-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LLAMA_CPP_COMMIT: "171527522610996f5f0acf12334e185156ca8f44"
+      HF_MODEL_REVISION: "9d50b2b8f00cac46357c4f4823851987745f9dfe"
+      GGUF_EXPECTED_SHA256: "22ec0f9cc99a90185312de3c882c84e7bd6789bdd050389844380a01a831d7f1"
+      GGUF_EXPECTED_BYTES: "1023645440"
+      GGUF_FILENAME: "granite-4.0-1b-Q4_K_M.gguf"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Document exact public runtimes and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/real-llm-evidence build/gguf
+          cat > build/real-llm-evidence/provenance.txt <<EOF
+          JAAM_AI_CANDIDATE_ONLY=1
+          NO_SCIENTIFIC_APPROVAL=1
+          G0_G2=PENDING
+          P004=DENY
+          FULL45=NO_GO
+          LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp
+          LLAMA_CPP_COMMIT=$LLAMA_CPP_COMMIT
+          MODEL_REPO=https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF
+          HF_MODEL_REVISION=$HF_MODEL_REVISION
+          GGUF_FILENAME=$GGUF_FILENAME
+          GGUF_EXPECTED_SHA256=$GGUF_EXPECTED_SHA256
+          GGUF_EXPECTED_BYTES=$GGUF_EXPECTED_BYTES
+          EOF
+          cat build/real-llm-evidence/provenance.txt
+
+      - name: Fetch pinned llama.cpp source and compile CPU-only server
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.1.0 https://github.com/ggml-org/llama.cpp.git build/llama.cpp
+          test "$(git -C build/llama.cpp rev-parse HEAD)" = "$LLAMA_CPP_COMMIT"
+          cmake -S build/llama.cpp -B build/llama.cpp/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build/llama.cpp/build --config Release --target llama-server --parallel 2
+          test -x build/llama.cpp/build/bin/llama-server
+          sha256sum build/llama.cpp/build/bin/llama-server | tee build/real-llm-evidence/runtime_binary_sha256.txt
+
+      - name: Download exact IBM GGUF with revision and SHA-256 pinned
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --show-error --silent --retry 2 --retry-delay 4 \
+            --connect-timeout 30 --max-time 900 \
+            -o "build/gguf/$GGUF_FILENAME" \
+            "https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF/resolve/$HF_MODEL_REVISION/$GGUF_FILENAME"
+          test "$(stat -c%s "build/gguf/$GGUF_FILENAME")" = "$GGUF_EXPECTED_BYTES"
+          echo "$GGUF_EXPECTED_SHA256  build/gguf/$GGUF_FILENAME" | sha256sum --check --status
+          printf '%s  %s\n' "$GGUF_EXPECTED_SHA256" "$GGUF_FILENAME" \
+            > build/real-llm-evidence/gguf_sha256.txt
+          echo "GGUF_PINNED_BYTES_AND_SHA256_PASS"
+
+      - name: Run actual GGUF inference on CPU with isolated laboratory
+        shell: bash
+        run: |
+          set -euo pipefail
+          SERVER="build/llama.cpp/build/bin/llama-server"
+          MODEL="build/gguf/$GGUF_FILENAME"
+          SERVER_SHA="$(sha256sum "$SERVER" | awk '{print $1}')"
+          python3 extensions/academic-assistant/python/local_llama_lab.py \
+            --server-bin "$SERVER" --expected-server-sha256 "$SERVER_SHA" \
+            --gguf-file "$MODEL" --expected-gguf-sha256 "$GGUF_EXPECTED_SHA256" \
+            --port 9931 --startup-seconds 150 --inference-seconds 80 \
+            --evidence-dir "build/real-llm-evidence" --execute \
+            > build/real-llm-evidence/client_stdout.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path("build/real-llm-evidence")
+          reports = list(root.glob("jaam-local-llm-*/report.json"))
+          if len(reports) != 1:
+              raise SystemExit("Expected exactly one real inference report")
+          data = json.loads(reports[0].read_text(encoding="utf-8"))
+          smoke = data.get("smoke_result", {})
+          assert data["status"] == "LAB_SMOKE_OBSERVED_REVIEW_REQUIRED", data["status"]
+          assert data["binary_launched"] is True
+          assert data["local_inference_attempted"] is True
+          assert data["model_identity"]["sha256"] == "22ec0f9cc99a90185312de3c882c84e7bd6789bdd050389844380a01a831d7f1"
+          assert data["model_generation_calls"] == 1
+          assert smoke["network_post_calls"] == 1
+          assert smoke["status"] == "LOCAL_GENERATION_OBSERVED_UNATTESTED"
+          assert bool(smoke.get("response_text", "").strip())
+          assert data["whole_system_8gb_validated"] is False
+          result = {
+              "schema": "jaam.ai.real_gguf_ci_evidence.v1",
+              "status": "REAL_LOCAL_API_RESPONSE_ON_PINNED_PROCESS_REVIEW_REQUIRED",
+              "scientific_authorization": False,
+              "model_sha256": data["model_identity"]["sha256"],
+              "binary_sha256": data["binary_identity"]["sha256"],
+              "model_generation_calls": 1,
+              "response_sha256": smoke["response_sha256"],
+              "expected_fixed_text_match": smoke.get("expected_text_match"),
+              "latency_ms": smoke.get("latency_ms"),
+              "server_startup_seconds": data.get("startup_seconds"),
+              "sampled_memory": data.get("resource_metrics"),
+              "whole_jaamsim_8gb_verified": False,
+              "c1_c4_scientific_result": None,
+          }
+          (root / "review_summary.json").write_text(
+              json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True),
+              encoding="utf-8")
+          print("REAL_GGUF_LOCAL_SMOKE_OBSERVED; still not scientific proof")
+          print(json.dumps(result, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Upload only compact trace and results (never GGUF or raw model logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: granite-1b-cpu-real-smoke-review-candidate
+          path: |
+            build/real-llm-evidence/provenance.txt
+            build/real-llm-evidence/runtime_binary_sha256.txt
+            build/real-llm-evidence/gguf_sha256.txt
+            build/real-llm-evidence/review_summary.json
+          if-no-files-found: ignore
+          retention-days: 7
