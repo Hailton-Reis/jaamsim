@@ -7,6 +7,11 @@ on:
       - "extensions/academic-assistant/python/local_llama_lab.py"
       - "extensions/academic-assistant/python/local_llama_smoke.py"
       - "extensions/academic-assistant/python/local_llama_preflight.py"
+      - "extensions/academic-assistant/python/c2_local_inference.py"
+      - "extensions/academic-assistant/python/c2_chat_bridge.py"
+      - "extensions/academic-assistant/python/c2_context.py"
+      - "extensions/academic-assistant/python/c2_retrieval.py"
+      - "docs/academic-assistant/GRANITE_C2_REAL_V14.md"
   workflow_dispatch:
 
 permissions:
@@ -15,7 +20,7 @@ permissions:
 jobs:
   granite-local-real-smoke:
     name: IBM Granite 4.0 1B GGUF Q4_K_M / real llama.cpp CPU
-    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'feature/jaam-ai-granite-real-smoke-v13-20261130'
+    if: github.event_name == 'workflow_dispatch' || (github.head_ref == 'feature/jaam-ai-granite-real-smoke-v13-20261130' || github.head_ref == 'feature/jaam-ai-granite-c2-real-v14-20261130')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -132,6 +137,145 @@ jobs:
           print(json.dumps(result, ensure_ascii=False, indent=2))
           PY
 
+      - name: Real Granite C2 synthetic-document integration (NO tools, NO scientific claim)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          root = Path.cwd()
+          sys.path.insert(0, str(root / "extensions/academic-assistant/python"))
+          import c2_local_inference as c2
+          import local_llama_lab as lab
+          import local_llama_preflight as guard
+
+          server = root / "build/llama.cpp/build/bin/llama-server"
+          gguf = root / "build/gguf" / os.environ["GGUF_FILENAME"]
+          expected_gguf = os.environ["GGUF_EXPECTED_SHA256"]
+          server_pin = lab.sha_file(server)
+          lab.check_binary(str(server), server_pin)
+          lab.check_model(str(gguf), expected_gguf)
+
+          corpus_parent = root / "extensions/academic-assistant/examples/c2-preflight"
+          manifest = corpus_parent / "manifest.json"
+          manifest_pin = hashlib.sha256(manifest.read_bytes()).hexdigest()
+          corpus = corpus_parent / "corpus"
+          evidence = root / "build/real-llm-evidence"
+          endpoint = "http://127.0.0.1:9932"
+          lab.check_port_available(9932)
+          log_path = evidence / "granite_c2_server_private.log"
+          argv = [
+              str(server), "--model", str(gguf),
+              "--host", "127.0.0.1", "--port", "9932",
+              "--ctx-size", "4096", "--parallel", "1",
+              "--threads", "2", "--n-gpu-layers", "0",
+          ]
+
+          process = None
+          monitor = None
+          outcome = None
+          negative = None
+          started = time.monotonic()
+          try:
+              with log_path.open("wb") as logfile:
+                  process = subprocess.Popen(
+                      argv, stdin=subprocess.DEVNULL, stdout=logfile,
+                      stderr=subprocess.STDOUT, cwd=evidence,
+                      env=lab.safe_environment(), shell=False)
+                  monitor = lab.Sampler(process.pid)
+                  monitor.start()
+                  assert lab.server_ready(endpoint, process, 150), "real model server did not start"
+                  models = guard.get_json(endpoint, "/v1/models", timeout=3.0)
+                  items = models.get("data") if isinstance(models, dict) else None
+                  assert isinstance(items, list) and len(items) == 1, "expected exactly one advertised model"
+                  model_id = items[0].get("id")
+                  assert isinstance(model_id, str) and model_id, "model id missing"
+                  model_id_pin = hashlib.sha256(model_id.encode("utf-8")).hexdigest()
+
+                  # The evidence-free query MUST return without contacting the model.
+                  negative = c2.c2_local(
+                      corpus, manifest, "xylophonuradazquert",
+                      expected_manifest_sha256=manifest_pin,
+                      expected_model_id_sha256=model_id_pin,
+                      endpoint=endpoint, execute=True)
+                  assert negative["status"] == "ABSTAINED_NO_EVIDENCE_NO_GENERATION", negative["status"]
+                  assert negative["model_generation_calls"] == 0
+                  assert negative["network_get_calls"] == 0
+                  assert negative["network_post_calls"] == 0
+
+                  # Only the pinned synthetic document is sent, never JaamSim state/tools.
+                  outcome = c2.c2_local(
+                      corpus, manifest, "Queue Server",
+                      expected_manifest_sha256=manifest_pin,
+                      expected_model_id_sha256=model_id_pin,
+                      endpoint=endpoint, execute=True, timeout_seconds=85)
+                  assert outcome["status"] == "C2_LOCAL_RESPONSE_OBSERVED_UNATTESTED", outcome.get("status")
+                  assert outcome["context_items"] >= 1
+                  assert outcome["model_generation_calls"] == 1
+                  assert outcome["network_post_calls"] == 1
+                  assert outcome["state_tool_calls"] == 0
+                  assert outcome["model_write_calls"] == 0
+                  assert outcome["read_tools"] == []
+                  assert outcome["write_model"] is False
+                  assert outcome["inference_real_attested"] is False
+                  assert isinstance(outcome["response_text_untrusted"], str)
+                  assert outcome["response_text_untrusted"].strip()
+          finally:
+              if process is not None:
+                  try:
+                      if process.poll() is None:
+                          process.terminate()
+                      process.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      process.kill()
+                      process.wait(timeout=5)
+              memory = monitor.stop() if monitor is not None else None
+
+          # Evidence is intentionally compact: no full model output, corpus text,
+          # original prompts, model weights, or unredacted server logs uploaded.
+          report = {
+              "schema": "jaam.ai.granite_real_c2_ci.v1",
+              "status": "REAL_C2_DOCUMENT_TO_LOCAL_LLM_OBSERVED_REVIEW_REQUIRED",
+              "candidate_only": True,
+              "g0_g2": "PENDING",
+              "p004": "DENY",
+              "full45": "NO_GO",
+              "model_gguf_sha256": expected_gguf,
+              "server_binary_sha256": server_pin,
+              "manifest_sha256": manifest_pin,
+              "corpus_sha256": outcome["corpus_sha256"],
+              "available_citations": outcome["available_citations"],
+              "referenced_citations": outcome["response_referenced_citations"],
+              "unsupported_citations": outcome["unsupported_citations"],
+              "citations_validated_as_answer_support": False,
+              "answer_sha256": outcome["response_sha256"],
+              "context_items": outcome["context_items"],
+              "model_generation_calls": outcome["model_generation_calls"],
+              "state_tool_calls": 0,
+              "write_model": False,
+              "no_evidence_query_abstained_without_generation": True,
+              "no_evidence_query_network_calls": negative["network_get_calls"] + negative["network_post_calls"],
+              "client_latency_ms": outcome["latency_ms"],
+              "total_wall_seconds": round(time.monotonic() - started, 2),
+              "sampled_memory": memory,
+              "whole_jaamsim_8gb_verified": False,
+              "scientific_result": None,
+          }
+          (evidence / "granite_c2_review_summary.json").write_text(
+              json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True),
+              encoding="utf-8")
+          print("REAL_GRANITE_C2_RETRIEVAL_LOCAL_GENERATION_OBSERVED; NOT SCIENTIFIC VALIDATION")
+          print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+          PY
+
       - name: Upload only compact trace and results (never GGUF or raw model logs)
         if: always()
         uses: actions/upload-artifact@v4
@@ -142,5 +286,6 @@ jobs:
             build/real-llm-evidence/runtime_binary_sha256.txt
             build/real-llm-evidence/gguf_sha256.txt
             build/real-llm-evidence/review_summary.json
+            build/real-llm-evidence/granite_c2_review_summary.json
           if-no-files-found: ignore
           retention-days: 7
